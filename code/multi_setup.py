@@ -12,7 +12,7 @@ from main import handle_args
 
 logger = logging.getLogger("multi_setup")
 
-logging.basicConfig(level=logging.DEBUG)
+logging.basicConfig(level=logging.INFO)
 
 
 def get_input(prompt, variant="text", options=None):
