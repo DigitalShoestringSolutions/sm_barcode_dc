@@ -37,17 +37,42 @@ class DeviceManager(dict):
     def get_udev_context(cls):
         return pyudev.Context()
 
+    REQUIRED_KEYS = {evdev.ecodes.KEY_1, evdev.ecodes.KEY_A, evdev.ecodes.KEY_ENTER}
+
+    @classmethod
+    def is_barcode_scanner(cls, udev_device):
+        """Return an open evdev.InputDevice if udev_device is a keyboard scanner, else None."""
+        if udev_device.device_node is None:
+            return None
+        if udev_device.properties.get("ID_INPUT_KEYBOARD") != "1":
+            return None
+
+        ev_dev = None
+        try:
+            ev_dev = evdev.InputDevice(udev_device.device_node)
+            supported_keys = set(ev_dev.capabilities().get(evdev.ecodes.EV_KEY, []))
+            if cls.REQUIRED_KEYS.issubset(supported_keys):
+                return ev_dev
+            ev_dev.close()
+        except OSError as e:
+            if e.errno == 19:
+                logger.error(f"Device at {udev_device.device_node} not available")
+            if ev_dev is not None:
+                try:
+                    ev_dev.close()
+                except Exception:
+                    pass
+        return None
+
     @classmethod
     def find_scanner_by_path(cls,path):
         logger.info(f"Searching for scanner at path: {path}")
         for device in cls.get_udev_context().list_devices(subsystem="input", ID_BUS="usb"):
-            if  device.device_node is not None and device.properties.get("ID_PATH") == path:
-                logger.info(f"Found device {device.device_node}")
-                try:
-                    return evdev.InputDevice(device.device_node)
-                except OSError as e:
-                    if e.errno == 19: # no device at node
-                        logger.error(f"Device at {device.device_node} not available")
+            if device.properties.get("ID_PATH") == path:
+                ev_dev = cls.is_barcode_scanner(device)
+                if ev_dev is not None:
+                    logger.info(f"Found scanner at {device.device_node}")
+                    return ev_dev
         return None
 
     def set_target_device_paths(self, devices_path_map):

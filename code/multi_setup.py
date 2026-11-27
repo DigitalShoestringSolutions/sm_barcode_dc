@@ -26,44 +26,48 @@ def get_input(prompt, variant="text", options=None):
 def print_output(message, variant="info"):
     print(json.dumps({"type": "output", "message": message, "variant": variant}))
 
-
 def bind_all(udev_ctx):
-    all_devices = []
+    devices_by_path = {}
 
     for device_details in udev_ctx.list_devices(subsystem="input", ID_BUS="usb"):
-        if device_details.device_node is not None:
+        path = device_details.properties.get("ID_PATH")
+        if not path or path in devices_by_path:
+            continue
+
+        device = multi_barcode_scan.DeviceManager.is_barcode_scanner(device_details)
+        if device is not None:
             try:
-                if device_details.properties["ID_INPUT_KEYBOARD"] == "1":
-                    # grab
-                    device = evdev.InputDevice(device_details.device_node)
-                    device.grab()
+                device.grab()
+                devices_by_path[path] = device
+            except Exception:
+                try:
+                    device.close()
+                except Exception:
+                    pass
 
-                    all_devices.append({"details": device_details, "device": device})
-            except Exception as e:
-                pass
-
-    return all_devices
+    return devices_by_path
 
 
-def release_all(all_devices):
-    for entry in all_devices:
+def release_all(devices_by_path):
+    for device in devices_by_path.values():
         try:
-            entry["device"].ungrab()
-        except Exception as e:
+            device.ungrab()
+        except Exception:
+            pass
+        try:
+            device.close()
+        except Exception:
             pass
 
 
-async def setup_locations(location_list, old_scanner_map, all_devices):
-    devices_with_ids = {
-        index: entry["device"] for index, entry in enumerate(all_devices)
-    }
+async def setup_locations(location_list, old_scanner_map, all_devices_by_path):
     all_scanners_generator = multi_barcode_scan.multi_device_scan_generator(
-        multi_barcode_scan.DeviceManager(devices_with_ids)
+        multi_barcode_scan.DeviceManager(all_devices_by_path)
     )
-    
+
     identified_map = {}
     end_early_flag = False
-    
+
     for location in location_list:
         if end_early_flag:
             break
@@ -75,85 +79,103 @@ async def setup_locations(location_list, old_scanner_map, all_devices):
             "To skip this location, type 'skip' and press Enter - or scan the 'skip' barcode.\nTo end setup, type 'end' and press Enter - or scan the 'end' barcode.",
             variant="info",
         )
-    
-        confirmed = None
-        selected_device = None
-        
+
+        confirmed_path = None
+        selected_path = None
+        was_kept_from_previous = False
+
         # get device for location
         while True:
             reading = await all_scanners_generator.__anext__()
-            device_id = reading["id"]
+            device_path = reading["id"]
             barcode_content = reading["barcode"]
-            if barcode_content.lower() == "skip":
+            if barcode_content.strip().lower() == "skip":
                 print_output(
                     f"Skipping location {location['name']}",
                     variant="info",
                 )
-                if old_scanner_map.get(location["id"]) is not None:
+                old_path = old_scanner_map.get(location["id"])
+                if old_path is not None:
                     print_output(
                         "This location had a previous scanner assigned - do you want to keep this assignment? \nType 'yes' or 'no' then press enter - or scan the appropriate barcode.",
                         variant="info",
                     )
                     while True:
                         response = await all_scanners_generator.__anext__()
-                        if response["barcode"].lower() in ["yes", "no"]:
+                        ans = response["barcode"].strip().lower()
+                        if ans in ["yes", "y", "no", "n"]:
                             break
                         print_output(
-                            f"Unexpected response - received {response["barcode"]}, please type 'yes' or 'no' then press enter - or scan the appropriate barcode.",
+                            f"Unexpected response - received {response['barcode']}, please type 'yes' or 'no' then press enter - or scan the appropriate barcode.",
                             variant="error",
                         )
-                    if response["barcode"].lower() in ["yes", "y"]:
-                        selected_device = old_scanner_map[location["id"]]
+                    if ans in ["yes", "y"]:
+                        if old_path not in all_devices_by_path:
+                            print_output(
+                                f"Previous scanner for {location['name']} is not connected - assignment not kept.",
+                                variant="error",
+                            )
+                        elif old_path in identified_map:
+                            existing_loc_name = next(
+                                (
+                                    loc["name"]
+                                    for loc in location_list
+                                    if loc["id"] == identified_map[old_path]
+                                ),
+                                "unknown",
+                            )
+                            print_output(
+                                f"Cannot keep assignment - that scanner is already assigned to {existing_loc_name}.",
+                                variant="error",
+                            )
+                        else:
+                            selected_path = old_path
+                            was_kept_from_previous = True
                 break
-            if barcode_content.lower() == "end":
+            if barcode_content.strip().lower() == "end":
                 print_output(
                     "Ending setup as requested", variant="info"
                 )
                 end_early_flag = True
                 break
-            if device_id == confirmed:
-                selected_device = device_id
+            if device_path == confirmed_path:
+                selected_path = device_path
                 break
+
             else:
-                if device_id in identified_map.keys():
-                    loc_id = identified_map[device_id][
-                        "location_id"
-                    ]
-                    loc_name = next(
+                if device_path in identified_map:
+                    existing_loc_name = next(
                         (
                             loc["name"]
                             for loc in location_list
-                            if loc["id"] == loc_id
+                            if loc["id"] ==  identified_map[device_path]
                         ),
                         "unknown",
                     )
                     print_output(
-                        f"This scanner is already set for location {loc_name}",
+                        f"This scanner is already set for location {existing_loc_name}",
                         variant="error",
                     )
                     continue
 
-                confirmed = device_id
+                confirmed_path = device_path
                 print_output(
                     f"Scanned barcode: {reading['barcode']}. Please scan again to confirm.",
                     variant="info",
                 )
             continue
-        
-        # if device selected, confirm and save
-        if selected_device is not None:
-            device_details = all_devices[selected_device]["details"]
-            print_output(
-                f"Second scan confirmed - scanner set for location {location['name']}",
-                variant="success",
-            )
 
-            identified_map[selected_device] = {
-                "location_id": location["id"],
-                "path": device_details.properties["ID_PATH"],
-            }
-    
-    return identified_map
+        # if device selected, confirm and save
+        if selected_path is not None:
+            msg = (
+                f"Kept previous scanner for location {location['name']}"
+                if was_kept_from_previous
+                else f"Second scan confirmed - scanner set for location {location['name']}"
+            )
+            print_output(msg, variant="success")
+            identified_map[selected_path] = location["id"]
+
+    return {loc_id: path for path, loc_id in identified_map.items()}
 
 
 if __name__ == "__main__":
@@ -202,10 +224,10 @@ if __name__ == "__main__":
                     variant="continue",
                 )
                 time.sleep(2)
-                all_devices = bind_all(
+                all_devices_by_path = bind_all(
                     multi_barcode_scan.DeviceManager.get_udev_context()
                 )
-                if len(all_devices) == 0:
+                if len(all_devices_by_path.values()) == 0:
                     print_output(
                         "No barcode scanners detected - please connect and try again",
                         variant="error",
@@ -214,13 +236,10 @@ if __name__ == "__main__":
 
                 loop = asyncio.new_event_loop()
 
-                identified_map = loop.run_until_complete(setup_locations(location_list, old_scanner_map, all_devices))             
-                
-                release_all(all_devices)
-                scanner_map = {
-                    details["location_id"]: details["path"]
-                    for details in identified_map.values()
-                }
+                scanner_map = loop.run_until_complete(
+                    setup_locations(location_list, old_scanner_map, all_devices_by_path)
+                )
+                release_all(all_devices_by_path)
                 multi_barcode_scan.write_scanner_map(scanner_map)
                 print_output("Setup complete!", variant="success")
     except Exception:
