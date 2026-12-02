@@ -56,7 +56,15 @@ class Blackboard(multiprocessing.Process):
         self.processes = config["processing"].get(
             "process", {}
         )  # <variable>: [<functions>]
-        # Todo: run hooks after initial blackboard setup
+
+        for process_details in self.processes.values():
+            source_var = process_details.get("apply_to")
+            source_type = self.variable_fmap.get(source_var)
+            if source_type:
+                for out_var in process_details.get("output_as", []):
+                    if out_var not in self.variable_fmap:
+                        self.variable_fmap[out_var] = source_type
+                        self.variable_rmap[source_type].append(out_var)
 
         self.triggered_by_variable = reverse_map_triggers(
             config["output"]
@@ -206,19 +214,29 @@ class Blackboard(multiprocessing.Process):
         if device_id not in self.trigger_tracking:
             self.trigger_tracking[device_id] = {name: set() for name in self.outputs}
 
+        blackboard = self.blackboard(device_id)
         device_trigger_tracking = self.trigger_tracking[device_id]
         base_set = self.triggered_by_variable.get(variable, [])
         triggered_set = []
+
         for name in base_set:
             trigger_policy = self.outputs[name].get("trigger_policy", "any")
             trigger_set = set(self.outputs[name]["triggers"])
             if trigger_policy == "all":
+                if blackboard.get(variable) is None:
+                    device_trigger_tracking[name].discard(variable)
+                    continue
                 device_trigger_tracking[name].add(variable)
                 if device_trigger_tracking[name] == trigger_set:
                     triggered_set.append(name)
-                    device_trigger_tracking[name].clear()
+                    device_trigger_tracking[name] = {
+                        var
+                        for var in device_trigger_tracking[name]
+                        if self.variable_fmap.get(var) in ("retain", "static")
+                    }
             else:
-                triggered_set.append(name)
+                if blackboard.get(variable) is not None:
+                    triggered_set.append(name)
 
         logger.debug(f"Triggered set = {triggered_set}")
         return triggered_set
@@ -243,6 +261,7 @@ class Blackboard(multiprocessing.Process):
     def clear_singles(self,blackboard):
         for var in self.singles_to_clear:
             blackboard[var] = None
+        self.singles_to_clear.clear()
 
     def dispatch(self, outputs):
         for output_msg in outputs:
