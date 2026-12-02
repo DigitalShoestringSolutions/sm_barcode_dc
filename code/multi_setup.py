@@ -1,14 +1,14 @@
-import logging
 import asyncio
-import evdev
 import json
-import multi_barcode_scan
-import traceback
-import requests
+import logging
 import time
+import traceback
+import evdev
+import multi_barcode_scan
+import requests
 
-import utilities.config_manager as config_manager
 from main import handle_args
+import utilities.config_manager as config_manager
 
 logger = logging.getLogger("multi_setup")
 
@@ -25,6 +25,7 @@ def get_input(prompt, variant="text", options=None):
 
 def print_output(message, variant="info"):
     print(json.dumps({"type": "output", "message": message, "variant": variant}))
+
 
 def bind_all(udev_ctx):
     devices_by_path = {}
@@ -58,6 +59,29 @@ def release_all(devices_by_path):
             device.close()
         except Exception:
             pass
+
+
+def fetch_location_list(conf):
+    print_output("Fetching location list...", variant="info")
+    url = conf.get("location_list_url", "http://identity-sds.docker.local/id/list/loc")
+    retry_count = 0
+    max_retries = 30
+    while retry_count < max_retries:
+        try:
+            response = requests.get(url)
+            return response.json()
+        except Exception as e:
+            logger.info(
+                f"Unable to fetch location list from {url}: {str(e)} -- retrying (attempt {retry_count})..."
+            )
+            retry_count += 1
+            time.sleep(5)
+            if retry_count >= max_retries:
+                raise e
+
+
+async def _read_stdin_line(loop):
+    return await loop.run_in_executor(None, input)
 
 
 async def setup_locations(location_list, old_scanner_map, all_devices_by_path):
@@ -133,22 +157,19 @@ async def setup_locations(location_list, old_scanner_map, all_devices_by_path):
                             was_kept_from_previous = True
                 break
             if barcode_content.strip().lower() == "end":
-                print_output(
-                    "Ending setup as requested", variant="info"
-                )
+                print_output("Ending setup as requested", variant="info")
                 end_early_flag = True
                 break
             if device_path == confirmed_path:
                 selected_path = device_path
                 break
-
             else:
                 if device_path in identified_map:
                     existing_loc_name = next(
                         (
                             loc["name"]
                             for loc in location_list
-                            if loc["id"] ==  identified_map[device_path]
+                            if loc["id"] == identified_map[device_path]
                         ),
                         "unknown",
                     )
@@ -178,6 +199,100 @@ async def setup_locations(location_list, old_scanner_map, all_devices_by_path):
     return {loc_id: path for path, loc_id in identified_map.items()}
 
 
+async def setup_indexed_scanners(all_devices_by_path):
+    loop = asyncio.get_running_loop()
+    all_scanners_generator = multi_barcode_scan.multi_device_scan_generator(
+        multi_barcode_scan.DeviceManager(all_devices_by_path)
+    )
+
+    identified_map = {}  # {device_path: index}
+    total_devices = len(all_devices_by_path)
+    current_index = 1
+
+    # Single persistent stdin reader task so typed "stop" works alongside USB scanner events
+    stdin_task = asyncio.create_task(_read_stdin_line(loop))
+    scan_task = asyncio.create_task(all_scanners_generator.__anext__())
+
+    try:
+        while len(identified_map) < total_devices:
+            print_output(
+                f"Please scan a barcode using scanner #{current_index}",
+                variant="heading",
+            )
+            print_output(
+                "Type 'stop' and press Enter - or scan the 'stop' barcode - to finish setup.",
+                variant="info",
+            )
+
+            confirmed_path = None
+            selected_path = None
+
+            while True:
+                done, _ = await asyncio.wait(
+                    {stdin_task, scan_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+                if stdin_task in done:
+                    typed = stdin_task.result().strip().lower()
+                    if typed == "stop":
+                        print_output("Stopping setup as requested", variant="info")
+                        return {idx: path for path, idx in identified_map.items()}
+                    print_output(
+                        f"Unexpected input '{typed}'. Type 'stop' and press Enter or scan a barcode.",
+                        variant="error",
+                    )
+                    stdin_task = asyncio.create_task(_read_stdin_line(loop))
+                    continue
+
+                if scan_task in done:
+                    reading = scan_task.result()
+                    scan_task = asyncio.create_task(all_scanners_generator.__anext__())
+
+                    device_path = reading["id"]
+                    barcode_content = reading["barcode"]
+
+                    if barcode_content.strip().lower() == "stop":
+                        print_output("Stopping setup as requested", variant="info")
+                        return {idx: path for path, idx in identified_map.items()}
+
+                    if device_path == confirmed_path:
+                        selected_path = device_path
+                        break
+
+                    if device_path in identified_map:
+                        existing_idx = identified_map[device_path]
+                        print_output(
+                            f"This scanner is already assigned as scanner #{existing_idx}",
+                            variant="error",
+                        )
+                        continue
+
+                    confirmed_path = device_path
+                    print_output(
+                        f"Scanned barcode: {barcode_content}. Please scan again with the same scanner to confirm.",
+                        variant="info",
+                    )
+
+            if selected_path is not None:
+                identified_map[selected_path] = current_index
+                print_output(
+                    f"Second scan confirmed - assigned as scanner #{current_index}",
+                    variant="success",
+                )
+                current_index += 1
+
+        print_output(
+            f"All {total_devices} connected scanner(s) have been assigned.",
+            variant="info",
+        )
+        return {idx: path for path, idx in identified_map.items()}
+    finally:
+        for task in (stdin_task, scan_task):
+            if not task.done():
+                task.cancel()
+
+
 if __name__ == "__main__":
     try:
         module_conf_file, user_conf_file, log_level = handle_args()
@@ -187,25 +302,16 @@ if __name__ == "__main__":
         if conf["module_enabled"] != True:
             print_output("Module not enabled - exiting", variant="success")
         else:
-            # fetch from identity service
-            print_output("Fetching location list...", variant="info")
-            url = conf.get(
-                "location_list_url", "http://identity-sds.docker.local/id/list/loc"
-            )
-            retry_count = 0
-            max_retries = 30
-            while retry_count < max_retries:
-                try:
-                    response = requests.get(url)
-                    location_list = response.json()
-                    break
-                except Exception as e:
-                    logger.info(f"Unable to fetch location list from {url}: {str(e)} -- retrying (attempt {retry_count})...")
-                    retry_count += 1
-                    time.sleep(5)
-                    if retry_count >= max_retries:
-                        raise e
-            
+            setup_mode = str(conf.get("setup_mode", "location")).strip().lower()
+            if setup_mode not in ("location", "indexed"):
+                raise ValueError(
+                    f"Invalid setup_mode '{setup_mode}'. Expected 'location' or 'indexed'."
+                )
+
+            location_list = None
+            if setup_mode == "location":
+                location_list = fetch_location_list(conf)
+
             print_output(
                 "Setting up Barcode Scanning Service Module", variant="heading"
             )
@@ -218,7 +324,6 @@ if __name__ == "__main__":
                     setup = False
 
             if not setup:
-
                 get_input(
                     "Please ensure all barcode scanners are now connected",
                     variant="continue",
@@ -232,14 +337,21 @@ if __name__ == "__main__":
                         "No barcode scanners detected - please connect and try again",
                         variant="error",
                     )
-                    exit(0)      
+                    exit(0)
 
                 loop = asyncio.new_event_loop()
+                try:
+                    if setup_mode == "indexed":
+                        coro = setup_indexed_scanners(all_devices_by_path)
+                    else:
+                        coro = setup_locations(
+                            location_list, old_scanner_map, all_devices_by_path
+                        )
+                    scanner_map = loop.run_until_complete(coro)
+                finally:
+                    release_all(all_devices_by_path)
+                    loop.close()
 
-                scanner_map = loop.run_until_complete(
-                    setup_locations(location_list, old_scanner_map, all_devices_by_path)
-                )
-                release_all(all_devices_by_path)
                 multi_barcode_scan.write_scanner_map(scanner_map)
                 print_output("Setup complete!", variant="success")
     except Exception:

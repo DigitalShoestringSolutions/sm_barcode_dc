@@ -45,6 +45,8 @@ class Blackboard(multiprocessing.Process):
             process_variable_config(config["variable"])
         )
         self._blackboard = {}
+
+        self.variable_rmap["single"].append("scanner_id")  # always a single use
         self.variable_rmap["single"].append("timestamp")  # always a single use
 
         self.process_package = config["processing"].get("directory", None)
@@ -62,7 +64,7 @@ class Blackboard(multiprocessing.Process):
         self.outputs = {
             item["name"]: item for item in config["output"]
         }  # <output_name>:<output>
-        self.trigger_tracking = {item["name"]: set() for item in config["output"]}
+        self.trigger_tracking = {}
 
         self.singles_to_clear = set()
 
@@ -70,10 +72,10 @@ class Blackboard(multiprocessing.Process):
         self.zmq_in = None
         self.zmq_out = None
 
-    def blackboard(self,key):
-        if key not in self._blackboard:
-            self._blackboard[key] = self._base_blackboard
-        return self._blackboard
+    def blackboard(self,device_id):
+        if device_id not in self._blackboard:
+            self._blackboard[device_id] = self._base_blackboard.copy()
+        return self._blackboard[device_id]
 
     def do_connect(self):
         self.zmq_in = context.socket(self.zmq_conf["in"]["type"])
@@ -95,10 +97,10 @@ class Blackboard(multiprocessing.Process):
             # get barcode
             msg = self.get_input_message()
             try:
-                id = msg["id"]
-                blackboard = self.blackboard(id)
-                blackboard["location_id"] = id
-                
+                device_id = msg["id"]
+                blackboard = self.blackboard(device_id)
+                blackboard["scanner_id"] = device_id
+
                 barcode = msg["barcode"]
                 timestamp = msg["timestamp"]
                 blackboard["timestamp"] = timestamp
@@ -117,7 +119,7 @@ class Blackboard(multiprocessing.Process):
             updated_vars = list(new_vars.keys())
             updated_vars.append(variable)
             for var in updated_vars:
-                triggered_set.extend(self.get_triggered(var))
+                triggered_set.extend(self.get_triggered(var,device_id))
             # form outputs
             outputs = self.get_outputs(triggered_set, blackboard)
             # clear single use
@@ -200,17 +202,21 @@ class Blackboard(multiprocessing.Process):
         out = dict(zip(process_outputs, compress_expand_result))
         return out
 
-    def get_triggered(self, variable):
+    def get_triggered(self, variable,device_id):
+        if device_id not in self.trigger_tracking:
+            self.trigger_tracking[device_id] = {name: set() for name in self.outputs}
+
+        device_trigger_tracking = self.trigger_tracking[device_id]
         base_set = self.triggered_by_variable.get(variable, [])
         triggered_set = []
         for name in base_set:
             trigger_policy = self.outputs[name].get("trigger_policy", "any")
             trigger_set = set(self.outputs[name]["triggers"])
             if trigger_policy == "all":
-                self.trigger_tracking[name].add(variable)
-                if self.trigger_tracking[name] == trigger_set:
+                device_trigger_tracking[name].add(variable)
+                if device_trigger_tracking[name] == trigger_set:
                     triggered_set.append(name)
-                    self.trigger_tracking[name].clear()
+                    device_trigger_tracking[name].clear()
             else:
                 triggered_set.append(name)
 
