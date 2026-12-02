@@ -80,8 +80,23 @@ def fetch_location_list(conf):
                 raise e
 
 
-async def _read_stdin_line(loop):
-    return await loop.run_in_executor(None, input)
+import threading
+
+
+def start_stdin_reader(loop):
+    queue = asyncio.Queue()
+
+    def _reader():
+        try:
+            while True:
+                line = input()
+                loop.call_soon_threadsafe(queue.put_nowait, line)
+        except EOFError:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    thread = threading.Thread(target=_reader, daemon=True)
+    thread.start()
+    return queue
 
 
 async def setup_locations(location_list, old_scanner_map, all_devices_by_path):
@@ -210,7 +225,8 @@ async def setup_indexed_scanners(all_devices_by_path):
     current_index = 1
 
     # Single persistent stdin reader task so typed "stop" works alongside USB scanner events
-    stdin_task = asyncio.create_task(_read_stdin_line(loop))
+    stdin_queue = start_stdin_reader(loop)
+    stdin_task = asyncio.create_task(stdin_queue.get())
     scan_task = asyncio.create_task(all_scanners_generator.__anext__())
 
     try:
@@ -234,7 +250,11 @@ async def setup_indexed_scanners(all_devices_by_path):
                 )
 
                 if stdin_task in done:
-                    typed = stdin_task.result().strip().lower()
+                    raw = stdin_task.result()
+                    if raw is None:  # EOF on stdin
+                        stdin_task = asyncio.create_task(asyncio.Future())  # idle
+                        continue
+                    typed = raw.strip().lower()
                     if typed == "stop":
                         print_output("Stopping setup as requested", variant="info")
                         return {idx: path for path, idx in identified_map.items()}
@@ -242,7 +262,7 @@ async def setup_indexed_scanners(all_devices_by_path):
                         f"Unexpected input '{typed}'. Type 'stop' and press Enter or scan a barcode.",
                         variant="error",
                     )
-                    stdin_task = asyncio.create_task(_read_stdin_line(loop))
+                    stdin_task = asyncio.create_task(stdin_queue.get())
                     continue
 
                 if scan_task in done:
